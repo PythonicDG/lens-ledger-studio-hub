@@ -8,10 +8,18 @@ const seeded = (): Platform => addStarterServices(getPlatform());
 const fillBasics = () => {
   fireEvent.change(screen.getByLabelText("Client name *"), { target: { value: "Asha Rao" } });
   fireEvent.change(screen.getByLabelText("Phone *"), { target: { value: "9876543210" } });
-  fireEvent.change(screen.getByLabelText("Event start date *"), { target: { value: "2026-12-12" } });
-  fireEvent.change(screen.getByLabelText("Event end date *"), { target: { value: "2026-12-14" } });
-  fireEvent.change(screen.getByLabelText("Venue *"), { target: { value: "Pune" } });
+  fireEvent.click(typeButton("Wedding"));
+  setField("Wedding", "Date", "2026-12-12");
+  fireEvent.click(screen.getByText("+ More than one day"));
+  setField("Wedding", "Last day", "2026-12-14");
+  setField("Wedding", "Venue", "Pune");
 };
+const typeButton = (name: string) =>
+  within(screen.getByRole("group", { name: "Shoot type" })).getByRole("button", { name });
+const pick = (name: string) =>
+  fireEvent.click(within(screen.getByRole("group", { name: "Events to cover" })).getByRole("button", { name }));
+const setField = (event: string, label: string, value: string) =>
+  fireEvent.change(within(screen.getByRole("group", { name: event })).getByLabelText(label), { target: { value } });
 const addPackage = (name: string) => {
   fireEvent.click(screen.getByText("Add package"));
   fireEvent.click(screen.getByRole("menuitem", { name: new RegExp(name) }));
@@ -27,9 +35,6 @@ describe("quotation form", () => {
     expect(update).not.toHaveBeenCalled();
     expect(screen.getByText("Enter the client name")).toBeInTheDocument();
     expect(screen.getByText("Enter a phone number")).toBeInTheDocument();
-    expect(screen.getByText("Pick the event start date")).toBeInTheDocument();
-    expect(screen.getByText("Pick the event end date")).toBeInTheDocument();
-    expect(screen.getByText("Enter the venue")).toBeInTheDocument();
     expect(screen.getByText("Add at least one package")).toBeInTheDocument();
   });
 
@@ -98,15 +103,87 @@ describe("quotation form", () => {
     expect(saved.packages.find((p) => p.name === "Wedding Gold")!.price).toBe(85000);
   });
 
+  it("saves without dates or a venue", () => {
+    const update = vi.fn();
+    render(<QuoteForm data={seeded()} update={update} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Client name *"), { target: { value: "Asha Rao" } });
+    fireEvent.change(screen.getByLabelText("Phone *"), { target: { value: "9876543210" } });
+    fireEvent.click(typeButton("Birthday"));
+    addPackage("Wedding Bronze");
+    fireEvent.click(screen.getByText("Save quotation"));
+    const saved = update.mock.calls[0]![0] as Platform;
+    expect(saved.quotes[0]).toMatchObject({ date: "", endDate: "", location: "" });
+  });
+
+  it("gives each wedding event its own date, time and venue in one quotation", () => {
+    const update = vi.fn();
+    render(<QuoteForm data={seeded()} update={update} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Client name *"), { target: { value: "Asha Rao" } });
+    fireEvent.change(screen.getByLabelText("Phone *"), { target: { value: "9876543210" } });
+    fireEvent.click(typeButton("Wedding"));
+    ["Pre-wedding", "Haldi", "Reception"].forEach(pick);
+    pick("Reception"); // tapping again removes it
+    setField("Haldi", "Date", "2026-12-10");
+    setField("Haldi", "Start time", "10:00");
+    setField("Wedding", "Date", "2026-12-12");
+    setField("Wedding", "Start time", "18:00");
+    setField("Wedding", "End time", "01:00");
+    setField("Wedding", "Venue", "Pune");
+    expect(screen.getByText("Ends the next day")).toBeInTheDocument();
+    // Price and team belong to packages only.
+    const card = within(screen.getByRole("group", { name: "Haldi" }));
+    expect(card.queryByLabelText(/price/i)).not.toBeInTheDocument();
+    expect(card.queryByLabelText(/team/i)).not.toBeInTheDocument();
+    addPackage("Wedding Gold");
+    fireEvent.click(screen.getByText("Save quotation"));
+    const quote = (update.mock.calls[0]![0] as Platform).quotes[0]!;
+    expect(quote).toMatchObject({ event: "Wedding", date: "2026-12-10", endDate: "2026-12-12" });
+    expect(quote.events!.map((e) => [e.name, e.date])).toEqual([
+      ["Haldi", "2026-12-10"],
+      ["Wedding", "2026-12-12"],
+      ["Pre-wedding", ""],
+    ]);
+    expect(quote.items).toEqual([{ name: "Wedding Gold", price: 85000 }]);
+  });
+
+  it("moves a price and team saved on an event into a package when the draft is edited", () => {
+    const update = vi.fn();
+    const event = { id: "e", name: "Haldi", date: "2026-12-10", endDate: "", startTime: "", endTime: "", location: "", services: "2 Photographers, drone", price: 15000 };
+    const client = { id: "c1", name: "Asha", email: "", phone: "9876543210", city: "", notes: "" };
+    const draft: Quote = {
+      id: "q1", number: "Q", enquiryId: "", clientId: "c1", packageId: "", event: "Wedding", date: "2026-12-10",
+      location: "", items: [], packages: [], events: [event], discount: 0, advance: 0, terms: "", status: "Draft", createdAt: "",
+    };
+    render(<QuoteForm data={{ ...seeded(), clients: [client], quotes: [draft] }} update={update} onClose={vi.fn()} existing={draft} />);
+    fireEvent.click(screen.getByText("Save quotation"));
+    const quote = (update.mock.calls[0]![0] as Platform).quotes[0]!;
+    expect(quote.items).toEqual([{ name: "Haldi", price: 15000 }]);
+    expect(quote.events![0]).toMatchObject({ price: 0, services: "" });
+    expect(quote.packages![0]!.team).toEqual([{ qty: 2, role: "Photographers" }, { qty: 1, role: "drone" }]);
+  });
+
+  it("adds team members from the dropdown to packages", () => {
+    const data = { ...seeded(), team: [{ id: "m", name: "Ravi", role: "Crane operator", phone: "" }] };
+    render(<QuoteForm data={data} update={vi.fn()} onClose={vi.fn()} />);
+    const add = (label: string, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    addPackage("Custom package");
+    ["Cinematographer", "Cinematographer", "Crane operator", "other"].forEach((role) => add("Add team member to package", role));
+    expect(screen.getByLabelText("Team role 1")).toHaveValue("Cinematographer");
+    expect(screen.getByLabelText("Team quantity 1")).toHaveValue(2);
+    expect(screen.getByLabelText("Team role 2")).toHaveValue("Crane operator");
+    expect(screen.getByLabelText("Team role 3")).toHaveValue("");
+  });
+
   it("rejects an event end date before the start date", () => {
     const update = vi.fn();
     render(<QuoteForm data={seeded()} update={update} onClose={vi.fn()} />);
     fillBasics();
     addPackage("Wedding Bronze");
-    fireEvent.change(screen.getByLabelText("Event end date *"), { target: { value: "2026-12-10" } });
+    setField("Wedding", "Last day", "2026-12-10");
     fireEvent.click(screen.getByText("Save quotation"));
     expect(update).not.toHaveBeenCalled();
-    expect(screen.getAllByText("End date cannot be before the start date").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Last day cannot be before the first day").length).toBeGreaterThan(0);
   });
 
   it("rejects a discount larger than the subtotal", () => {
@@ -138,12 +215,13 @@ describe("quotation form", () => {
     );
     expect(screen.getByLabelText("Client name *")).toHaveValue("Old Client");
     expect(screen.getByLabelText("Package price (₹)")).toHaveValue(30000);
-    fireEvent.change(screen.getByLabelText("Venue *"), { target: { value: "Goa" } });
+    fireEvent.change(screen.getByLabelText("Venue"), { target: { value: "Goa" } });
     fireEvent.click(screen.getByText("Save quotation"));
     const saved = update.mock.calls[0]![0] as Platform;
     expect(saved.quotes).toHaveLength(1);
     expect(saved.clients).toHaveLength(1);
-    // Quotations saved before multi-day events default the end date to the start date.
+    // Quotations saved before events existed become a single event with the old date.
+    expect(saved.quotes[0]!.events).toMatchObject([{ name: "Wedding", date: "2026-11-01", location: "Goa" }]);
     expect(saved.quotes[0]).toMatchObject({ location: "Goa", discount: 1000, endDate: "2026-11-01" });
     expect(saved.quotes[0]!.packages![0]!.price).toBe(30000);
   });
@@ -195,6 +273,28 @@ describe("quotation PDF", () => {
     expect(text).toContain("Prewedding Stories");
     expect(text).toContain("Wedding Stories");
     expect(text).toContain("Terms & Conditions");
+  });
+
+  it("leaves out the date and venue rows when they are undecided", async () => {
+    // Labels are drawn letter by letter, so join the drawn strings before looking for them.
+    const drawn = async (extra: Partial<Quote>) =>
+      [...(await build(base([pkg(1)], extra))).text.matchAll(/\((.*)\) Tj/g)].map((m) => m[1]).join("");
+    const dated = await drawn({});
+    expect(dated).toContain("EVENT DATE");
+    expect(dated).toContain("VENUE");
+    const undated = await drawn({ date: "", endDate: "", location: "" });
+    expect(undated).toContain("CLIENT");
+    expect(undated).not.toContain("EVENT DATE");
+    expect(undated).not.toContain("VENUE");
+  });
+
+  it("prints a schedule with each event's date, time, venue and price", async () => {
+    const event = { id: "e", name: "Haldi", date: "2026-12-10", endDate: "", startTime: "10:00", endTime: "13:00", location: "Asha's home", services: "", price: 15000 };
+    const events = [event, { ...event, id: "e2", name: "Pre-wedding", date: "", startTime: "", endTime: "", location: "", price: 0 }];
+    const { text } = await build(base([], { events, items: [{ name: "Haldi", price: 15000 }] }));
+    for (const part of ["Event Schedule", "Haldi", "10 Dec 2026", "10:00 AM - 1:00 PM", "Asha's home", "Rs. 15,000", "Date to be decided", "Subtotal"])
+      expect(text).toContain(part);
+    expect(text).not.toContain("No packages added");
   });
 
   it("omits the totals summary when no package is counted", async () => {

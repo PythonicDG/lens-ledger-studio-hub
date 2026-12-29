@@ -1,4 +1,4 @@
-import { Children, cloneElement, isValidElement, useEffect, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
+import { Children, cloneElement, isValidElement, useEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import {
@@ -36,23 +36,40 @@ import {
 } from "@/lib/auth";
 import { getStudio, saveStudio } from "@/lib/flow";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { EventSchedule } from "@/components/event-schedule";
 import { buildQuotationFor } from "@/lib/quotation-pdf";
 import { QuotationPdfSettings } from "@/components/quotation-pdf-settings";
 import { SubscriptionSettings } from "@/components/subscription-settings";
 import { SUBSCRIPTION_CHANGED_EVENT, fetchSubscription, subscriptionSummary, type Subscription } from "@/lib/billing";
 import {
+  MAX_EVENTS,
+  SHOOT_TYPES,
   addStarterServices,
   assignmentPaid,
+  blankEvent,
   blankQuotePackage,
+  bookingEvents,
   calcTotals,
   copyQuotePackages,
+  crewRoles,
   duplicateQuotePackage,
+  endsNextDay,
+  eventConflicts,
+  eventDays,
+  eventHasDetails,
   finalizeQuote,
+  moveEventPricesToPackages,
+  formatEventDate,
+  formatEventTime,
   packageDetailsFrom,
   packageTotal,
+  quoteEvents,
   quotePackageFrom,
   quotePackagesOf,
   quoteTotals,
+  scheduleOf,
+  summarizeEvents,
+  validateEvents,
   validateQuote,
   assistBalance,
   assistPaid,
@@ -78,6 +95,7 @@ import {
   type QuotePackage,
   type QuoteValidation,
   type Service,
+  type ShootEvent,
   type TeamAssignment,
   type TeamMember,
   type TeamPayment,
@@ -418,9 +436,6 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
     return () => window.removeEventListener("frameflow:platform", refresh);
   }, []);
   useEffect(() => {
-    void hydratePlatform();
-  }, []);
-  useEffect(() => {
     if (!getAuthToken()) return;
     const refreshQuotes = () => listSharedQuotes()
       .then((shared) => {
@@ -437,7 +452,8 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
         if (changed) savePlatform({ ...currentData, quotes });
       })
       .catch(() => {});
-    void refreshQuotes();
+    // Load the saved data first: it would otherwise overwrite newer client decisions.
+    void hydratePlatform().then(refreshQuotes);
     window.addEventListener("focus", refreshQuotes);
     const quoteRefresh = window.setInterval(refreshQuotes, 30000);
     return () => {
@@ -480,6 +496,7 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
       rootId,
       version: Math.max(...versions.map((q) => q.version || 1)) + 1,
       items: source.items.map((item) => ({ ...item })),
+      events: source.events?.map((e) => ({ ...e })),
       packages: source.packages && copyQuotePackages(source.packages),
       packageDetails: source.packageDetails && {
         ...source.packageDetails,
@@ -510,9 +527,10 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
   }, 0);
   const received = data.payments.reduce((sum, p) => sum + Number(p.amount), 0);
   const pending = Math.max(0, totalBooked - received);
-  const upcoming = [...data.bookings]
-    .filter((b) => b.date >= today())
-    .sort((a, b) => a.date.localeCompare(b.date));
+  const schedule = scheduleOf(data);
+  const upcoming = schedule.filter(
+    (s) => s.kind === "booking" && (s.event.endDate || s.event.date) >= today(),
+  );
   const attention = [
     ...data.quotes.filter((q) => q.status === "Changes requested").map((q) => ({
       id: q.id,
@@ -789,20 +807,26 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
                   </div>
                   {upcoming.length ? (
                     <div className="mt-5 divide-y divide-border">
-                      {upcoming.slice(0, 4).map((b) => (
-                        <div key={b.id} className="flex gap-4 py-4">
+                      {upcoming.slice(0, 4).map(({ key, event, shoot, clientId }) => (
+                        <div key={key} className="flex gap-4 py-4">
                           <span className="flex h-12 w-12 flex-col items-center justify-center rounded-xl bg-olive-soft text-olive">
                             <strong className="text-lg leading-none">
-                              {new Date(`${b.date}T12:00:00`).getDate()}
+                              {new Date(`${event.date}T12:00:00`).getDate()}
                             </strong>
                             <small className="mt-0.5 text-[9px] uppercase">
-                              {new Date(`${b.date}T12:00:00`).toLocaleString("en-IN", { month: "short" })}
+                              {new Date(`${event.date}T12:00:00`).toLocaleString("en-IN", { month: "short" })}
                             </small>
                           </span>
                           <span>
-                            <strong className="text-sm">{b.event}</strong>
+                            <strong className="text-sm">{event.name || shoot}</strong>
                             <span className="mt-1 block text-xs text-muted-foreground">
-                              {client(b.clientId)?.name} · {b.location || "Location to confirm"}
+                              {[
+                                client(clientId)?.name,
+                                formatEventTime(event),
+                                event.location || "Location to confirm",
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
                             </span>
                           </span>
                         </div>
@@ -1035,7 +1059,7 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
 
           {current === "quotations" &&
             (data.quotes.length ? (
-              <Table heads={["Quote", "Client & event", "Date", "Total", "Status", "Actions"]}>
+              <Table heads={["Quote", "Client & shoot", "Event dates", "Total", "Status", "Actions"]}>
                 {[...data.quotes].reverse().map((q) => (
                   <tr key={q.id}>
                     <Td>
@@ -1048,7 +1072,9 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
                       <strong>{client(q.clientId)?.name}</strong>
                       <span className="mt-1 block text-xs text-muted-foreground">{q.event}</span>
                     </Td>
-                    <Td>{formatDateRange(q.date, q.endDate)}</Td>
+                    <Td>
+                      <EventDates events={quoteEvents(q)} />
+                    </Td>
                     <Td className="font-semibold">{money(quoteTotal(q))}</Td>
                     <Td>
                       <Badge
@@ -1095,7 +1121,7 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
             ) : (
               <Empty
                 title="Create a quotation"
-                body="Enter client details and add priced services or a package to create your first quotation."
+                body="Add the client, pick the events with their dates, and set your price."
                 action={
                   <div className="flex gap-2">
                     <button className={btn} onClick={() => open("quote")}>
@@ -1108,7 +1134,7 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
 
           {current === "bookings" &&
             (data.bookings.length ? (
-              <Table heads={["Booking", "Shoot date", "Team", "Progress", "Actions"]}>
+              <Table heads={["Booking", "Event dates", "Team", "Progress", "Actions"]}>
                 {[...data.bookings]
                   .sort((a, b) => a.date.localeCompare(b.date))
                   .map((b) => (
@@ -1120,8 +1146,7 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
                         </span>
                       </Td>
                       <Td>
-                        {formatDate(b.date)}
-                        {b.endDate && b.endDate !== b.date ? ` – ${formatDate(b.endDate)}` : ""}
+                        <EventDates events={bookingEvents(b)} />
                       </Td>
                       <Td>
                         {b.assignments.length ? (
@@ -1197,6 +1222,15 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
                   </button>
                 </div>
               </div>
+              <div className="mb-3 flex flex-wrap gap-4 text-xs text-muted-foreground">
+                <span className="flex items-center gap-2">
+                  <span className="h-3 w-5 rounded bg-[#cfe2c8]" /> Confirmed
+                </span>
+                <span className="flex items-center gap-2">
+                  <span className="h-3 w-5 rounded border border-dashed border-amber-400 bg-amber-50" /> Tentative,
+                  waiting for the client
+                </span>
+              </div>
               <div className="grid grid-cols-7 border-l border-t border-border text-center text-[11px] font-semibold text-muted-foreground">
                 {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d) => (
                   <div key={d} className="border-b border-r border-border bg-[#faf9f5] py-3">
@@ -1229,8 +1263,8 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
                   (_, i) => {
                     const day = i + 1;
                     const iso = `${calendarMonth.getFullYear()}-${String(calendarMonth.getMonth() + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-                    const shoots = data.bookings.filter(
-                      (b) => b.date <= iso && (b.endDate || b.date) >= iso,
+                    const shoots = schedule.filter(
+                      (s) => s.event.date <= iso && (s.event.endDate || s.event.date) >= iso,
                     );
                     return (
                       <div
@@ -1242,13 +1276,29 @@ export function PlatformApp({ section = "dashboard" }: { section?: string }) {
                         >
                           {day}
                         </span>
-                        {shoots.map((b) => (
+                        {shoots.map((s) => (
                           <button
-                            key={b.id}
-                            onClick={() => open("shoot", b.id)}
-                            className="mt-1 block w-full truncate rounded bg-[#e4eee0] px-0.5 py-1 text-left text-[9px] font-semibold text-[#3d6544] sm:px-1.5 sm:text-[10px]"
+                            key={s.key}
+                            onClick={() => open(s.kind === "booking" ? "shoot" : "quotePreview", s.id)}
+                            title={[
+                              s.event.name || s.shoot,
+                              client(s.clientId)?.name,
+                              formatEventTime(s.event),
+                              s.event.location,
+                              s.tentative ? "Waiting for client" : "Confirmed",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                            className={`mt-1 block w-full truncate rounded px-0.5 py-1 text-left text-[9px] font-semibold sm:px-1.5 sm:text-[10px] ${
+                              s.tentative
+                                ? "border border-dashed border-amber-400 bg-amber-50 text-amber-800"
+                                : "bg-[#e4eee0] text-[#3d6544]"
+                            }`}
                           >
-                            {b.event}
+                            {s.event.name || s.shoot}
+                            <span className="hidden font-normal sm:block sm:truncate">
+                              {client(s.clientId)?.name}
+                            </span>
                           </button>
                         ))}
                       </div>
@@ -2016,6 +2066,229 @@ function ClientForm({
     </Modal>
   );
 }
+/** Dropdown that adds one crew role each time it is used. */
+function RolePicker({
+  roles,
+  label,
+  onPick,
+  onOther,
+}: {
+  roles: string[];
+  label: string;
+  onPick: (role: string) => void;
+  /** Offers "Other" for a role that is not in the list. */
+  onOther?: () => void;
+}) {
+  return (
+    <select
+      aria-label={label}
+      className="min-w-0 max-w-full cursor-pointer rounded-lg border border-dashed border-olive bg-white px-2.5 py-1.5 text-xs font-semibold text-olive outline-none transition hover:bg-olive-soft/40 focus:ring-2 focus:ring-olive/20"
+      value=""
+      onChange={(e) => (e.target.value === "other" ? onOther?.() : onPick(e.target.value))}
+    >
+      <option value="" disabled>
+        + Add team member
+      </option>
+      {roles.map((role) => (
+        <option key={role} value={role}>
+          {role}
+        </option>
+      ))}
+      {onOther && <option value="other">Other (type your own)</option>}
+    </select>
+  );
+}
+
+/** Compact list of event dates for table cells. */
+function EventDates({ events }: { events: ShootEvent[] }) {
+  if (events.length === 1) return <>{formatEventDate(events[0]!)}</>;
+  return (
+    <ul className="space-y-1 text-xs">
+      {events.map((e) => (
+        <li key={e.id}>
+          <strong>{e.name}</strong>{" "}
+          <span className={e.date ? "text-muted-foreground" : "text-amber-700"}>{formatEventDate(e)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** A card per event with its own date, time and venue. */
+function EventCards({
+  data,
+  events,
+  errors,
+  onChange,
+  quoting = false,
+  ignore,
+}: {
+  data: Platform;
+  events: ShootEvent[];
+  errors: QuoteValidation;
+  onChange: (events: ShootEvent[]) => void;
+  /** Quotations can also rename and remove events. */
+  quoting?: boolean;
+  ignore: { quoteId?: string | undefined; bookingId?: string | undefined };
+}) {
+  const [multiDay, setMultiDay] = useState<string[]>([]);
+  const patch = (id: string, change: Partial<ShootEvent>) =>
+    onChange(events.map((e) => (e.id === id ? { ...e, ...change } : e)));
+  const remove = (e: ShootEvent) => {
+    if (eventHasDetails(e) && !window.confirm(`Remove ${e.name || "this event"} and its details?`)) return;
+    onChange(events.filter((x) => x.id !== e.id));
+  };
+  return (
+    <div className="space-y-3">
+      {events.map((e) => {
+        const conflicts = eventConflicts(data, e, ignore);
+        const several = multiDay.includes(e.id) || !!e.endDate;
+        return (
+          <div
+            key={e.id}
+            role="group"
+            aria-label={e.name || "New event"}
+            className="rounded-xl border border-border bg-white p-3 sm:p-4"
+          >
+            <div className="mb-3 flex items-center gap-3">
+              {quoting ? (
+                <input
+                  aria-label="Event name"
+                  aria-invalid={errors[`eventName:${e.id}`] ? true : undefined}
+                  className={`min-w-0 flex-1 rounded-lg border bg-transparent px-2 py-1 text-base font-semibold outline-none transition hover:border-border focus:border-olive focus:bg-white sm:max-w-xs ${errors[`eventName:${e.id}`] ? "border-rose-500" : e.name ? "border-transparent" : "border-border"}`}
+                  placeholder="Event name, e.g. Cocktail party"
+                  maxLength={100}
+                  value={e.name}
+                  onChange={(x) => patch(e.id, { name: x.target.value })}
+                />
+              ) : (
+                <strong className="min-w-0 flex-1 truncate text-base">{e.name}</strong>
+              )}
+              {!e.date && (
+                <span className="hidden sm:block">
+                  <Badge tone="amber">Date to be decided</Badge>
+                </span>
+              )}
+              {quoting && (
+                <button
+                  type="button"
+                  className={`${miniRemove} ml-auto shrink-0`}
+                  aria-label={`Remove ${e.name || "event"}`}
+                  onClick={() => remove(e)}
+                >
+                  <Trash2 size={16} />
+                </button>
+              )}
+            </div>
+            {errors[`eventName:${e.id}`] && (
+              <p className="-mt-2 mb-3 text-[11px] font-medium text-rose-600">{errors[`eventName:${e.id}`]}</p>
+            )}
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <div className="col-span-2 sm:col-span-1">
+                <Input
+                  label={several ? "First day" : "Date"}
+                  type="date"
+                  value={e.date}
+                  error={errors[`eventDate:${e.id}`]}
+                  onChange={(x) => patch(e.id, { date: x.target.value })}
+                />
+                {!several && (
+                  <button
+                    type="button"
+                    className={`${miniAdd} mt-1.5`}
+                    onClick={() => setMultiDay([...multiDay, e.id])}
+                  >
+                    + More than one day
+                  </button>
+                )}
+              </div>
+              {several && (
+                <div className="col-span-2 sm:col-span-1">
+                  <Input
+                    label="Last day"
+                    type="date"
+                    min={e.date || undefined}
+                    value={e.endDate}
+                    error={errors[`eventEnd:${e.id}`]}
+                    onChange={(x) => patch(e.id, { endDate: x.target.value })}
+                  />
+                  <button
+                    type="button"
+                    className={`${miniAdd} mt-1.5`}
+                    onClick={() => {
+                      setMultiDay(multiDay.filter((id) => id !== e.id));
+                      patch(e.id, { endDate: "" });
+                    }}
+                  >
+                    Only one day
+                  </button>
+                </div>
+              )}
+              <Input
+                label="Start time"
+                type="time"
+                value={e.startTime}
+                onChange={(x) => patch(e.id, { startTime: x.target.value })}
+              />
+              <div>
+                <Input
+                  label="End time"
+                  type="time"
+                  value={e.endTime}
+                  onChange={(x) => patch(e.id, { endTime: x.target.value })}
+                />
+                {endsNextDay(e) && <p className="mt-1 text-[11px] text-muted-foreground">Ends the next day</p>}
+              </div>
+              <div className="col-span-2 lg:col-span-1">
+                <Input
+                  label="Venue"
+                  placeholder="Hall or city"
+                  maxLength={200}
+                  value={e.location}
+                  onChange={(x) => patch(e.id, { location: x.target.value })}
+                />
+              </div>
+            </div>
+            {!!conflicts.length && (
+              <div role="status" className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <strong>You already have work on this date.</strong> You can still save if another team is free.
+                <ul className="mt-1 list-disc pl-4">
+                  {conflicts.map((c, i) => (
+                    <li key={i}>{c}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const chip = (on: boolean) =>
+  `inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-sm font-medium transition ${
+    on ? "border-olive bg-olive text-white" : "border-border bg-white hover:border-olive"
+  }`;
+
+/** A numbered step of the quotation form. */
+function Step({ n, title: heading, hint, children }: { n: number; title: string; hint?: string; children: ReactNode }) {
+  return (
+    <section className="rounded-2xl border border-border bg-[#faf9f5] p-4 sm:p-5">
+      <div className="mb-4 flex items-start gap-3">
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-olive text-xs font-bold text-white">
+          {n}
+        </span>
+        <div>
+          <h3 className="text-lg leading-7">{heading}</h3>
+          {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
+        </div>
+      </div>
+      {children}
+    </section>
+  );
+}
+
 function PackageMenu({
   available,
   onPick,
@@ -2084,12 +2357,14 @@ const materialRow = "mb-1.5 grid w-full min-w-0 grid-cols-[minmax(0,1fr)_28px] i
 
 function PackageEditor({
   pkg,
+  roles,
   errors,
   onChange,
   onDuplicate,
   onRemove,
 }: {
   pkg: QuotePackage;
+  roles: string[];
   errors: QuoteValidation;
   onChange: (patch: Partial<QuotePackage>) => void;
   onDuplicate: () => void;
@@ -2144,13 +2419,20 @@ function PackageEditor({
         <div className={panel}>
           <div className="mb-2 flex items-center justify-between">
             <Label>Team</Label>
-            <button
-              type="button"
-              className={miniAdd}
-              onClick={() => onChange({ team: [...pkg.team, { qty: 1, role: "" }] })}
-            >
-              + Add member
-            </button>
+            <RolePicker
+              roles={roles}
+              label="Add team member to package"
+              onPick={(role) => {
+                const at = pkg.team.findIndex((t) => t.role.trim().toLowerCase() === role.toLowerCase());
+                onChange({
+                  team:
+                    at < 0
+                      ? [...pkg.team, { qty: 1, role }]
+                      : pkg.team.map((t, i) => (i === at ? { ...t, qty: (Number(t.qty) || 0) + 1 } : t)),
+                });
+              }}
+              onOther={() => onChange({ team: [...pkg.team, { qty: 1, role: "" }] })}
+            />
           </div>
           {pkg.team.map((t, i) => (
             <div key={i} className={teamRow}>
@@ -2255,7 +2537,7 @@ export function QuoteForm({
     existingClient || { id: newId(), name: "", email: "", phone: "", city: "", notes: "" },
   );
   const [f, setF] = useState<Quote>(
-    (existing && { ...existing, endDate: existing.endDate || existing.date }) || {
+    existing || {
       id: newId(),
       number: `${data.settings.invoicePrefix || "FF"}-Q-${String(data.quotes.length + 1).padStart(4, "0")}`,
       enquiryId: "",
@@ -2274,18 +2556,48 @@ export function QuoteForm({
       createdAt: new Date().toISOString(),
     },
   );
-  const [pkgs, setPkgs] = useState<QuotePackage[]>(() => (existing ? copyQuotePackages(quotePackagesOf(existing)) : []));
+  // Price and team are edited in packages only; earlier drafts could also hold them on an event.
+  const [initial] = useState(() =>
+    existing
+      ? moveEventPricesToPackages(quoteEvents(existing), copyQuotePackages(quotePackagesOf(existing)))
+      : { events: [], packages: [] },
+  );
+  const [pkgs, setPkgs] = useState<QuotePackage[]>(initial.packages);
   const [activeId, setActiveId] = useState(pkgs[0]?.id || "");
   const [submitted, setSubmitted] = useState(false);
+  const [events, setEvents] = useState<ShootEvent[]>(initial.events);
+  const [otherType, setOtherType] = useState(!!existing && !SHOOT_TYPES[existing.event]);
 
-  const calcInput = { packages: pkgs, discount: f.discount, advance: f.advance };
+  const suggested = SHOOT_TYPES[f.event] || [];
+  const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  const chooseType = (type: string) => {
+    setOtherType(!type);
+    setF({ ...f, event: type });
+    // Start with the main event, but never throw away details that were already typed.
+    if (!events.some(eventHasDetails)) setEvents([blankEvent(type)]);
+  };
+  const nameOther = (type: string) => {
+    if (events.length === 1 && events[0]!.name === f.event) setEvents([{ ...events[0]!, name: type }]);
+    setF({ ...f, event: type });
+  };
+  const toggleEvent = (name: string) => {
+    const found = events.find((e) => sameName(e.name, name));
+    if (!found) {
+      // Keep the usual order of functions (haldi before wedding), with custom events last.
+      const rank = (n: string) => suggested.findIndex((x) => sameName(x, n));
+      const at = events.findIndex((e) => rank(e.name) < 0 || rank(e.name) > rank(name));
+      const index = at < 0 ? events.length : at;
+      return setEvents([...events.slice(0, index), blankEvent(name), ...events.slice(index)]);
+    }
+    if (eventHasDetails(found) && !window.confirm(`Remove ${name} and its details?`)) return;
+    setEvents(events.filter((e) => e.id !== found.id));
+  };
+
+  const calcInput = { packages: pkgs, events, discount: f.discount, advance: f.advance };
   const totals = calcTotals(calcInput);
   const errors = validateQuote({
     clientName: client.name,
     phone: client.phone,
-    date: f.date,
-    endDate: f.endDate,
-    venue: f.location,
     ...calcInput,
   });
   const shown: QuoteValidation = submitted ? errors : {};
@@ -2328,17 +2640,17 @@ export function QuoteForm({
     const keys = Object.keys(errors);
     if (keys.length) {
       const bad = keys.map((k) => k.split(":")[1]).find((id) => id && pkgs.some((p) => p.id === id));
-      if (bad && !["clientName", "phone", "date", "endDate", "venue"].some((k) => k in errors)) setActiveId(bad);
+      if (bad && !["clientName", "phone"].some((k) => k in errors)) setActiveId(bad);
       toast.error(errors[keys[0]!]!);
       return;
     }
     const quote = finalizeQuote({
       ...f,
+      events,
       packages: pkgs,
       packageId: pkgs[0]?.sourceId || "",
       packageDetails: undefined,
-      event: f.event.trim() || "Event",
-      location: f.location.trim(),
+      event: f.event.trim() || events[0]?.name.trim() || "Event",
       clientId: clientId || client.id,
     });
     const saved: Client = {
@@ -2368,66 +2680,9 @@ export function QuoteForm({
   return (
     <Modal title={existing ? `Edit ${existing.number}` : "New quotation"} onClose={onClose} xl>
       <form onSubmit={submit} noValidate className="space-y-3">
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          <Input
-            label="Client name *"
-            value={client.name}
-            error={shown.clientName}
-            onChange={(e) => setClient({ ...client, name: e.target.value })}
-          />
-          <Input
-            label="Phone *"
-            type="tel"
-            value={client.phone}
-            error={shown.phone}
-            onChange={(e) => setClient({ ...client, phone: e.target.value })}
-          />
-          <Input
-            label="Event start date *"
-            type="date"
-            value={f.date}
-            error={shown.date}
-            onChange={(e) => {
-              const date = e.target.value;
-              // Keep the end date in step for single-day events and never let it fall before the start.
-              const endDate = !f.endDate || f.endDate === f.date || f.endDate < date ? date : f.endDate;
-              setF({ ...f, date, endDate });
-            }}
-          />
-          <Input
-            label="Event end date *"
-            type="date"
-            value={f.endDate || ""}
-            min={f.date || undefined}
-            error={shown.endDate}
-            onChange={(e) => setF({ ...f, endDate: e.target.value })}
-          />
-          <Input
-            label="Venue *"
-            value={f.location}
-            error={shown.venue}
-            onChange={(e) => setF({ ...f, location: e.target.value })}
-          />
-        </div>
-        <div className="flex flex-wrap items-end gap-3">
-          <div className="w-full sm:w-52">
-            <Input
-              label="Event type"
-              placeholder="Wedding"
-              value={f.event}
-              onChange={(e) => setF({ ...f, event: e.target.value })}
-            />
-          </div>
-          <div className="w-full sm:w-64">
-            <Input
-              label="Email (optional)"
-              type="email"
-              value={client.email}
-              onChange={(e) => setClient({ ...client, email: e.target.value })}
-            />
-          </div>
-          {!!data.clients.length && (
-            <div className="w-full sm:w-56">
+        <Step n={1} title="Client">
+          <div className={`grid gap-3 sm:grid-cols-2 ${data.clients.length ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
+            {!!data.clients.length && (
               <Select label="Existing client" value={clientId} onChange={(e) => chooseClient(e.target.value)}>
                 <option value="">New client</option>
                 {data.clients.map((c) => (
@@ -2436,11 +2691,107 @@ export function QuoteForm({
                   </option>
                 ))}
               </Select>
+            )}
+            <Input
+              label="Client name *"
+              value={client.name}
+              error={shown.clientName}
+              onChange={(e) => setClient({ ...client, name: e.target.value })}
+            />
+            <Input
+              label="Phone *"
+              type="tel"
+              value={client.phone}
+              error={shown.phone}
+              onChange={(e) => setClient({ ...client, phone: e.target.value })}
+            />
+            <Input
+              label="Email (optional)"
+              type="email"
+              value={client.email}
+              onChange={(e) => setClient({ ...client, email: e.target.value })}
+            />
+          </div>
+        </Step>
+
+        <Step n={2} title="Events and dates" hint="Leave a date empty if the client has not decided it yet.">
+          <Label>What is the shoot for?</Label>
+          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Shoot type">
+            {Object.keys(SHOOT_TYPES).map((type) => (
+              <button
+                key={type}
+                type="button"
+                aria-pressed={!otherType && f.event === type}
+                className={chip(!otherType && f.event === type)}
+                onClick={() => chooseType(type)}
+              >
+                {type}
+              </button>
+            ))}
+            <button type="button" aria-pressed={otherType} className={chip(otherType)} onClick={() => chooseType("")}>
+              Other
+            </button>
+            {otherType && (
+              <input
+                aria-label="Shoot type name"
+                className={`${fieldClass} sm:max-w-56`}
+                placeholder="e.g. Baby shower"
+                maxLength={100}
+                value={f.event}
+                onChange={(e) => nameOther(e.target.value)}
+              />
+            )}
+          </div>
+          {suggested.length > 1 && (
+            <div className="mt-4">
+              <Label>Which events will you cover? Tap to add or remove.</Label>
+              <div className="flex flex-wrap gap-2" role="group" aria-label="Events to cover">
+                {suggested.map((name) => {
+                  const on = events.some((e) => sameName(e.name, name));
+                  return (
+                    <button
+                      key={name}
+                      type="button"
+                      aria-pressed={on}
+                      className={chip(on)}
+                      onClick={() => toggleEvent(name)}
+                    >
+                      {on ? <Check size={14} /> : <Plus size={14} />} {name}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
-        </div>
+          {shown.events && <p className="mt-3 text-[11px] font-medium text-rose-600">{shown.events}</p>}
+          {!!events.length && (
+            <div className="mt-4">
+              <EventCards
+                data={data}
+                events={events}
+                errors={shown}
+                onChange={setEvents}
+                quoting
+                ignore={{ quoteId: existing?.id }}
+              />
+            </div>
+          )}
+          {(!!events.length || !!f.event) && events.length < MAX_EVENTS && (
+            <button
+              type="button"
+              className={`${secondary} mt-3`}
+              onClick={() => setEvents([...events, blankEvent()])}
+            >
+              <Plus size={15} /> Add another event
+            </button>
+          )}
+        </Step>
 
-        <div className="rounded-2xl border border-border bg-[#faf9f5] p-3">
+        <Step
+          n={3}
+          title="Packages and price"
+          hint="Add one package for the whole shoot, or a separate package for each event. Set the team and price inside it."
+        >
           <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Packages in this quotation">
             {pkgs.map((p) => (
               <button
@@ -2468,6 +2819,7 @@ export function QuoteForm({
               <PackageEditor
                 key={active.id}
                 pkg={active}
+                roles={crewRoles(data)}
                 errors={shown}
                 onChange={(patch) => patchPackage(active.id, patch)}
                 onDuplicate={() => duplicate(active)}
@@ -2479,20 +2831,7 @@ export function QuoteForm({
               </p>
             )}
           </div>
-        </div>
-
-        <details className="rounded-xl border border-border bg-white px-3 py-2 text-sm">
-          <summary className="cursor-pointer text-xs font-semibold">Terms</summary>
-          <textarea
-            aria-label="Terms"
-            className={`${miniInput} mt-2 min-h-16 resize-y`}
-            value={f.terms}
-            onChange={(e) => setF({ ...f, terms: e.target.value })}
-          />
-        </details>
-
-        <div className="sticky bottom-0 -mx-4 border-t border-border bg-background px-4 pb-1 pt-3 sm:-mx-8 sm:px-8">
-          <div className="grid grid-cols-2 gap-3 sm:max-w-md">
+          <div className="mt-4 grid grid-cols-2 gap-3 border-t border-border pt-4 sm:max-w-md">
             <Input
               label="Discount (₹)"
               type="number"
@@ -2512,8 +2851,21 @@ export function QuoteForm({
               onChange={(e) => setF({ ...f, advance: Number(e.target.value) })}
             />
           </div>
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="grid flex-1 grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-4" aria-live="polite">
+        </Step>
+
+        <details className="rounded-xl border border-border bg-white px-3 py-2 text-sm">
+          <summary className="cursor-pointer text-xs font-semibold">Terms</summary>
+          <textarea
+            aria-label="Terms"
+            className={`${miniInput} mt-2 min-h-16 resize-y`}
+            value={f.terms}
+            onChange={(e) => setF({ ...f, terms: e.target.value })}
+          />
+        </details>
+
+        <div className="sticky bottom-0 -mx-4 border-t border-border bg-background px-4 pb-1 pt-3 sm:-mx-8 sm:px-8">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="grid w-full grid-cols-2 gap-x-4 gap-y-1 sm:w-auto sm:flex-1 sm:grid-cols-4" aria-live="polite">
               {stat("Subtotal", money(totals.subtotal))}
               {stat("Discount", `− ${money(totals.discount)}`)}
               {stat("Total", money(totals.total), "text-base font-bold")}
@@ -2592,8 +2944,11 @@ export async function buildDocument(
   pdf.text("PROJECT", 112, 90);
   pdf.setFont("helvetica", "normal");
   pdf.text(q.event, 112, 98);
-  pdf.text(formatDateRange(q.date, q.endDate), 112, 104);
-  if (q.location) pdf.text(q.location, 112, 110);
+  // The booking holds the latest dates and venues; the quotation keeps the ones first agreed.
+  const when = booking?.date ? booking : q;
+  const where = booking?.location || q.location;
+  pdf.text(when?.date ? formatDateRange(when.date, when.endDate) : "Date to be decided", 112, 104);
+  if (where) pdf.text((pdf.splitTextToSize(plain(where), 80) as string[]).slice(0, 2), 112, 110);
   y = 126;
 
   // Invoices and receipts bill the counted lines only; quotations use buildQuotationFor.
@@ -2731,6 +3086,21 @@ function QuotePreview({
         date: q.date,
         ...(q.endDate ? { end_date: q.endDate } : {}),
         location: q.location,
+        ...(q.events
+          ? {
+              events: q.events.map((e) => ({
+                id: e.id,
+                name: e.name,
+                date: e.date,
+                end_date: e.endDate,
+                start_time: e.startTime,
+                end_time: e.endTime,
+                location: e.location,
+                services: e.services,
+                price: e.price,
+              })),
+            }
+          : {}),
         items: q.items,
         ...(q.packageDetails ? { package_details: q.packageDetails } : {}),
         ...(q.packages
@@ -2794,11 +3164,18 @@ function QuotePreview({
           <div>
             <p className="text-xs uppercase tracking-wider text-muted-foreground">Event</p>
             <strong className="mt-1 block">{q.event}</strong>
-            <span className="text-muted-foreground">
-              {formatDateRange(q.date, q.endDate)} · {q.location}
+            <span className={q.events ? "hidden" : "text-muted-foreground"}>
+              {[q.date ? formatDateRange(q.date, q.endDate) : "Date to be decided", q.location]
+                .filter(Boolean)
+                .join(" · ")}
             </span>
           </div>
         </div>
+        {q.events && (
+          <div className="mt-5">
+            <EventSchedule events={q.events} />
+          </div>
+        )}
         {q.packages ? (
           <div className="mt-5 space-y-3">
             {q.packages.map((p) => (
@@ -2841,7 +3218,7 @@ function QuotePreview({
             </div>
           </>
         )}
-        {(!q.packages || q.packages.some((p) => p.countInTotal)) && (
+        {(!q.packages || !!q.items.length) && (
           <div className="mt-5 border-t border-border pt-4 text-sm">
             <div className="flex justify-between py-1">
               <span>Subtotal</span>
@@ -2925,9 +3302,8 @@ function BookingForm({
   );
   const [quoteId, setQuoteId] = useState(selectedQuote?.id || choices[0]?.id || "");
   const q = data.quotes.find((x) => x.id === quoteId);
-  const [date, setDate] = useState(q?.date || "");
-  const [endDate, setEndDate] = useState(q?.endDate || q?.date || "");
-  const [location, setLocation] = useState(q?.location || "");
+  const [events, setEvents] = useState<ShootEvent[]>(q ? quoteEvents(q) : []);
+  const errors = validateEvents(events);
   const [advance, setAdvance] = useState(q?.advance || 0);
   const [method, setMethod] = useState("UPI");
   const [bookingId] = useState(newId);
@@ -2935,22 +3311,26 @@ function BookingForm({
   const changeQuote = (id: string) => {
     const next = data.quotes.find((x) => x.id === id);
     setQuoteId(id);
-    setDate(next?.date || "");
-    setEndDate(next?.endDate || next?.date || "");
-    setLocation(next?.location || "");
+    setEvents(next ? quoteEvents(next) : []);
+    // Assignments belong to the previous quotation's dates.
+    setDraft({ ...draft, assignments: [], payNow: {} });
     setAdvance(next?.advance || 0);
   };
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!q || !date || endDate < date) {
-      toast.error("Choose a quote and valid shoot dates.");
+    const problem = !q
+      ? "Choose an accepted quotation."
+      : Object.values(errors)[0] ||
+        (events.some((x) => x.date) ? "" : "Set the date of at least one event to create the booking.");
+    if (problem || !q) {
+      toast.error(problem);
       return;
     }
     if (advance > quoteTotal(q)) {
       toast.error("Advance exceeds the quotation total.");
       return;
     }
-    const teamError = validateTeam(data, draft, date, endDate || date);
+    const teamError = validateTeam(data, draft, events);
     if (teamError) {
       toast.error(teamError);
       return;
@@ -2960,10 +3340,10 @@ function BookingForm({
       quoteId: q.id,
       clientId: q.clientId,
       event: q.event,
-      date,
-      endDate: endDate || date,
-      location,
-      serviceNames: q.items.map((i) => i.name),
+      ...summarizeEvents(events),
+      serviceNames: q.packages?.some((p) => p.countInTotal)
+        ? q.packages.filter((p) => p.countInTotal).map((p) => p.title)
+        : q.items.map((i) => i.name),
       assignments: draft.assignments,
       checklist: [],
       notes: "",
@@ -3013,22 +3393,15 @@ function BookingForm({
             <p className="mt-2 font-bold">Quote total {money(quoteTotal(q))}</p>
           </div>
         )}
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Input
-            label="Shoot start date *"
-            type="date"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-            required
-          />
-          <Input
-            label="Shoot end date"
-            type="date"
-            value={endDate}
-            onChange={(e) => setEndDate(e.target.value)}
-          />
-        </div>
-        <Input label="Location" value={location} onChange={(e) => setLocation(e.target.value)} />
+        {!!events.length && (
+          <div>
+            <h3 className="text-lg">Event dates</h3>
+            <p className="mb-3 text-xs text-muted-foreground">
+              Check each date with the client. An undecided date can be added later from the booking.
+            </p>
+            <EventCards data={data} events={events} errors={errors} onChange={setEvents} ignore={{ quoteId: q?.id }} />
+          </div>
+        )}
         <div className="grid gap-4 sm:grid-cols-2">
           <Input
             label="Advance received (₹)"
@@ -3050,8 +3423,7 @@ function BookingForm({
           data={data}
           draft={draft}
           onChange={setDraft}
-          start={date}
-          end={endDate || date}
+          events={events}
           bookingId={bookingId}
         />
         <FormActions onCancel={onClose} label="Confirm booking" />
@@ -3071,6 +3443,25 @@ function ShootForm({
   booking: Booking;
 }) {
   const [f, setF] = useState(b);
+  const [events, setEvents] = useState<ShootEvent[]>(() => bookingEvents(b));
+  const errors = validateEvents(events);
+  // Last real date of each event, so its team can follow when the date is changed.
+  const lastDates = useRef(Object.fromEntries(events.map((e) => [e.id, e.date])));
+  const reschedule = (next: ShootEvent[]) => {
+    const days = new Set(eventDays(next).map((d) => d.date));
+    const moves = new Map<string, string>();
+    next.forEach((e) => {
+      const before = lastDates.current[e.id];
+      if (e.date && before && before !== e.date && !days.has(before)) moves.set(before, e.date);
+      if (e.date) lastDates.current[e.id] = e.date;
+    });
+    if (moves.size)
+      setDraft((d) => ({
+        ...d,
+        assignments: d.assignments.map((a) => ({ ...a, date: moves.get(a.date) || a.date })),
+      }));
+    setEvents(next);
+  };
   const [draft, setDraft] = useState<TeamDraft>({
     assignments: b.assignments.map((a) => ({ ...a })),
     payNow: {},
@@ -3078,11 +3469,13 @@ function ShootForm({
   });
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!f.date || f.endDate < f.date) {
-      toast.error("Check the shoot dates.");
+    const problem =
+      Object.values(errors)[0] || (events.some((x) => x.date) ? "" : "Keep a date on at least one event.");
+    if (problem) {
+      toast.error(problem);
       return;
     }
-    const teamError = validateTeam(data, draft, f.date, f.endDate);
+    const teamError = validateTeam(data, draft, events);
     if (teamError) {
       toast.error(teamError);
       return;
@@ -3090,7 +3483,7 @@ function ShootForm({
     update({
       ...data,
       bookings: data.bookings.map((x) =>
-        x.id === b.id ? { ...f, assignments: draft.assignments } : x,
+        x.id === b.id ? { ...f, ...summarizeEvents(events), assignments: draft.assignments } : x,
       ),
       teamPayments: [...data.teamPayments, ...teamPaymentsFor(draft, b)],
     });
@@ -3104,32 +3497,24 @@ function ShootForm({
           <strong>{data.clients.find((c) => c.id === b.clientId)?.name}</strong>
           <span className="ml-3 text-muted-foreground">{b.serviceNames.join(" · ")}</span>
         </div>
-        <div className="grid gap-4 sm:grid-cols-3">
-          <Input
-            label="Start date"
-            type="date"
-            value={f.date}
-            onChange={(e) => setF({ ...f, date: e.target.value })}
-            required
-          />
-          <Input
-            label="End date"
-            type="date"
-            value={f.endDate}
-            onChange={(e) => setF({ ...f, endDate: e.target.value })}
-          />
-          <Input
-            label="Location"
-            value={f.location}
-            onChange={(e) => setF({ ...f, location: e.target.value })}
+        <div>
+          <h3 className="text-lg">Event dates</h3>
+          <p className="mb-3 text-xs text-muted-foreground">
+            Change one event without affecting the others. Its assigned team moves to the new date.
+          </p>
+          <EventCards
+            data={data}
+            events={events}
+            errors={errors}
+            onChange={reschedule}
+            ignore={{ quoteId: b.quoteId, bookingId: b.id }}
           />
         </div>
         <TeamAssignmentsEditor
           data={data}
           draft={draft}
           onChange={setDraft}
-          start={f.date}
-          end={f.endDate || f.date}
+          events={events}
           bookingId={b.id}
         />
         <Textarea
@@ -3323,12 +3708,13 @@ type TeamDraft = { assignments: TeamAssignment[]; payNow: Record<string, number>
 const payMethods = ["UPI", "Bank transfer", "Cash", "Card", "Other"];
 const teamRoles = ["Photographer", "Cinematographer", "Drone operator", "Editor", "Assistant", "Other"];
 
-function validateTeam(data: Platform, draft: TeamDraft, start: string, end: string) {
+function validateTeam(data: Platform, draft: TeamDraft, events: ShootEvent[]) {
+  const days = eventDays(events);
   const seen = new Set<string>();
   for (const a of draft.assignments) {
     const name = data.team.find((t) => t.id === a.memberId)?.name || "Team member";
-    if (!a.date || a.date < start || a.date > (end || start)) {
-      return `${name}: choose a date within the shoot dates (${formatDate(start)} – ${formatDate(end || start)}).`;
+    if (!days.some((d) => d.date === a.date)) {
+      return `${name}: choose one of the event dates.`;
     }
     const key = `${a.memberId}|${a.date}`;
     if (seen.has(key)) return `${name} is added twice on ${formatDate(a.date)}.`;
@@ -3361,15 +3747,13 @@ function TeamAssignmentsEditor({
   data,
   draft,
   onChange,
-  start,
-  end,
+  events,
   bookingId,
 }: {
   data: Platform;
   draft: TeamDraft;
   onChange: (d: TeamDraft) => void;
-  start: string;
-  end: string;
+  events: ShootEvent[];
   bookingId: string;
 }) {
   const [memberId, setMemberId] = useState("");
@@ -3377,7 +3761,14 @@ function TeamAssignmentsEditor({
   const [date, setDate] = useState("");
   const [fee, setFee] = useState(0);
   const [advance, setAdvance] = useState(0);
-  const day = date || start;
+  const days = eventDays(events);
+  const isShootDay = (d: string) => days.some((x) => x.date === d);
+  const day = isShootDay(date) ? date : days[0]?.date || "";
+  const dayOptions = days.map((d) => (
+    <option key={d.date} value={d.date}>
+      {d.names} · {formatDate(d.date)}
+    </option>
+  ));
   const picked = data.team.find((t) => t.id === memberId);
   const matches = data.team.filter((t) =>
     `${t.name} ${t.role}`.toLowerCase().includes(query.trim().toLowerCase()),
@@ -3389,8 +3780,8 @@ function TeamAssignmentsEditor({
   const add = () => {
     const problem = !picked
       ? "Select a team member first."
-      : !day || day < start || day > (end || start)
-        ? "Choose a date within the shoot dates."
+      : !day
+        ? "Set an event date first."
         : draft.assignments.some((a) => a.memberId === picked.id && a.date === day)
           ? `${picked.name} is already added on ${formatDate(day)}.`
           : advance < 0 || advance > fee
@@ -3438,7 +3829,7 @@ function TeamAssignmentsEditor({
         <div>
           <h3 className="text-lg">Team &amp; payments</h3>
           <p className="text-xs text-muted-foreground">
-            Assign people day by day — each assignment has its own date, fee and payment.
+            Assign people to each event. Every assignment has its own fee and payment.
           </p>
         </div>
         {draft.assignments.length > 0 && (
@@ -3481,14 +3872,10 @@ function TeamAssignmentsEditor({
             {!matches.length && <span className="text-xs text-muted-foreground">No team member matches.</span>}
           </div>
           <div className="mt-3 grid gap-3 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end">
-            <Input
-              label="Date"
-              type="date"
-              min={start}
-              max={end || start}
-              value={day}
-              onChange={(e) => setDate(e.target.value)}
-            />
+            <Select label="Event" value={day} onChange={(e) => setDate(e.target.value)}>
+              {!days.length && <option value="">No dates set</option>}
+              {dayOptions}
+            </Select>
             <Input
               label="Fee (₹)"
               type="number"
@@ -3529,7 +3916,7 @@ function TeamAssignmentsEditor({
           {sorted.map((a) => {
             const member = data.team.find((t) => t.id === a.memberId);
             const paid = assignmentPaid(data, a.id);
-            const outside = !!a.date && (a.date < start || a.date > (end || start));
+            const outside = !isShootDay(a.date);
             return (
               <div
                 key={a.id}
@@ -3544,14 +3931,10 @@ function TeamAssignmentsEditor({
                     {member && busyElsewhere(member.id, a.date) && <Badge tone="amber">Busy elsewhere</Badge>}
                   </div>
                 </div>
-                <Input
-                  label="Date"
-                  type="date"
-                  min={start}
-                  max={end || start}
-                  value={a.date}
-                  onChange={(e) => patch(a.id, { date: e.target.value })}
-                />
+                <Select label="Event" value={a.date} onChange={(e) => patch(a.id, { date: e.target.value })}>
+                  {outside && <option value={a.date}>{a.date ? formatDate(a.date) : "Choose an event"}</option>}
+                  {dayOptions}
+                </Select>
                 <Input
                   label="Fee (₹)"
                   type="number"

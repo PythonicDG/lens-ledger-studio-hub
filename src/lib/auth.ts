@@ -150,6 +150,18 @@ export type PublicQuote = {
     /** Absent on quotations shared before multi-day events. */
     end_date?: string;
     location: string;
+    /** Absent on quotations shared before events had their own dates. */
+    events?: {
+      id: string;
+      name: string;
+      date: string;
+      end_date: string;
+      start_time: string;
+      end_time: string;
+      location: string;
+      services: string;
+      price: number;
+    }[];
     items: { name: string; price: number }[];
     package_details?: {
       name: string;

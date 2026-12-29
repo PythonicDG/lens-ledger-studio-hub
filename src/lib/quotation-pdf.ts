@@ -7,11 +7,14 @@ import { getStudio } from "./flow";
 import {
   formatDate,
   formatDateRange,
+  formatEventDate,
+  formatEventTime,
   quotePackagesOf,
   quoteTotals,
   type Platform,
   type Quote,
   type QuotePackage,
+  type ShootEvent,
 } from "./platform";
 
 /** Photos used for any slot that has no upload yet. */
@@ -328,6 +331,8 @@ export type QuotationPdfInput = {
   issued: string;
   event: string;
   eventDate: string;
+  /** Printed as a schedule before the packages. */
+  events: ShootEvent[];
   location: string;
   packages: QuotePackage[];
   totals: PdfTotals;
@@ -509,11 +514,8 @@ export async function buildQuotationPdf(input: QuotationPdfInput): Promise<jsPDF
   };
 
   newPage();
-  sectionTitle(
-    f.packagesHeading,
-    `Ref ${input.number} v${input.version}  |  Issued ${input.issued}`,
-  );
-
+  const ref = `Ref ${input.number} v${input.version}  |  Issued ${input.issued}`;
+  const pricedEvents = input.events.some((e) => e.price > 0);
   const colW = (W - 14) / 2;
   const LINE = 4.6;
   const wrap = (text: string, width: number, font: [string, string], size: number) => {
@@ -522,6 +524,44 @@ export async function buildQuotationPdf(input: QuotationPdfInput): Promise<jsPDF
     return p.splitTextToSize(plain(text), width) as string[];
   };
 
+  // Event schedule: one row per event, never split across pages.
+  if (input.events.length) {
+    sectionTitle("Event Schedule", ref);
+    input.events.forEach((e) => {
+      const name = wrap(e.name, 48, ["times", "bold"], 12);
+      const when = [formatEventDate(e), formatEventTime(e)]
+        .filter(Boolean)
+        .flatMap((t) => wrap(t, 58, ["helvetica", "normal"], 9.5));
+      const where = [e.location, e.services]
+        .filter(Boolean)
+        .flatMap((t) => wrap(t, pricedEvents ? 34 : 58, ["helvetica", "normal"], 9.5));
+      const rowH = Math.max(name.length * 5, when.length * LINE, where.length * LINE) + 6;
+      ensure(rowH);
+      p.setFont("times", "bold");
+      p.setFontSize(12);
+      ink(p, C.burgundy);
+      p.text(name, M, y + 4);
+      p.setFont("helvetica", "normal");
+      p.setFontSize(9.5);
+      ink(p, C.ink);
+      p.text(when, M + 52, y + 4);
+      if (where.length) p.text(where, M + 114, y + 4);
+      if (e.price > 0) {
+        p.setFont("helvetica", "bold");
+        p.text(rs(e.price), M + W, y + 4, { align: "right" });
+      }
+      stroke(p, C.goldSoft);
+      p.setLineWidth(0.25);
+      p.line(M, y + rowH - 2, M + W, y + rowH - 2);
+      y += rowH + 1;
+    });
+    y += 8;
+  }
+
+  if (input.packages.length || !pricedEvents) {
+    if (y > 28) ensure(70);
+    sectionTitle(f.packagesHeading, input.events.length ? undefined : ref);
+  }
   input.packages.forEach((pkg, index) => {
     const team = pkg.team.map((t) => wrap(`${t.qty} x ${t.role}`, colW - 5, ["helvetica", "normal"], 9.5));
     const materials = pkg.materials.filter((m) => m.trim()).map((m) => wrap(m, colW - 5, ["helvetica", "normal"], 9.5));
@@ -601,7 +641,7 @@ export async function buildQuotationPdf(input: QuotationPdfInput): Promise<jsPDF
     }
     y = top + cardH + 7;
   });
-  if (!input.packages.length) {
+  if (!input.packages.length && !pricedEvents) {
     p.setFont("helvetica", "italic");
     p.setFontSize(10);
     ink(p, C.muted);
@@ -611,7 +651,7 @@ export async function buildQuotationPdf(input: QuotationPdfInput): Promise<jsPDF
 
   // ----------------------------------------------------------- summary
   const t = input.totals;
-  const counted = input.packages.some((pk) => pk.countInTotal);
+  const counted = pricedEvents || input.packages.some((pk) => pk.countInTotal);
   const clientLines: [string, string][] = [
     ["Client", input.client?.name || "Client"],
     ["Phone", input.client?.phone || ""],
@@ -789,8 +829,10 @@ export function buildQuotationFor(
     version: q.version || 1,
     issued: formatDate(todayIso()),
     event: q.event,
-    eventDate: q.date ? formatDateRange(q.date, q.endDate) : "",
-    location: q.location,
+    // The schedule already lists each date and venue; a single old-style date goes in the summary.
+    eventDate: q.date && !q.events ? formatDateRange(q.date, q.endDate) : "",
+    location: q.events ? "" : q.location,
+    events: q.events || [],
     packages: quotePackagesOf(q),
     totals: quoteTotals(q),
     advance: q.advance,

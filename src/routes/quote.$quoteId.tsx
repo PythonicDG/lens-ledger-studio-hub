@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Check, MessageSquare, X } from "lucide-react";
 import { toast } from "sonner";
+import { EventSchedule } from "@/components/event-schedule";
 import { decidePublicQuote, fetchPublicQuote, type PublicQuote } from "@/lib/auth";
 import { formatDateRange, money } from "@/lib/platform";
 
@@ -59,14 +60,27 @@ function QuoteDecision() {
               </p>
               <h2 className="mt-2 text-2xl">{q.event}</h2>
               <p className="mt-2 text-sm text-muted-foreground">
-                For {q.client_name} · {formatDateRange(q.date, q.end_date)}
+                For {q.client_name}
+                {!q.events && ` · ${q.date ? formatDateRange(q.date, q.end_date) : "Date to be decided"}`}
               </p>
-              <p className="text-sm text-muted-foreground">{q.location}</p>
+              {!q.events && <p className="text-sm text-muted-foreground">{q.location}</p>}
             </div>
             <span className="h-fit rounded-full bg-[#e8eee5] px-3 py-1 text-xs font-semibold text-olive">
               {quote.status}
             </span>
           </div>
+          {q.events && (
+            <div className="mt-8">
+              <EventSchedule
+                events={q.events.map((e) => ({
+                  ...e,
+                  endDate: e.end_date,
+                  startTime: e.start_time,
+                  endTime: e.end_time,
+                }))}
+              />
+            </div>
+          )}
           {q.packages ? (
             <div className="mt-8 space-y-4">
               {q.packages.map((p) => (
@@ -149,7 +163,7 @@ function QuoteDecision() {
               </div>
             </>
           )}
-          {(!q.packages || q.packages.some((p) => p.count_in_total)) && (
+          {(!q.packages || !!q.items.length) && (
             <div className="mt-5 border-t border-border pt-5 text-sm">
               <div className="flex justify-between py-1">
                 <span>Subtotal</span>

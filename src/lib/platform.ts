@@ -67,16 +67,36 @@ export type Enquiry = {
   notes: string;
   status: "New" | "Contacted" | "Quoted" | "Closed";
 };
+/** One function of a shoot (pre-wedding, haldi, reception...) with its own date, time and venue. */
+export type ShootEvent = {
+  id: string;
+  name: string;
+  /** Empty until the date is decided. */
+  date: string;
+  /** Last day, only for an event that runs over several days. */
+  endDate: string;
+  /** "HH:MM". An end time earlier than the start time means the event ends the next day. */
+  startTime: string;
+  endTime: string;
+  location: string;
+  /** Crew text on quotations made before the team moved to packages only. */
+  services: string;
+  /** Event price on quotations made before pricing moved to packages only; still added to their total. */
+  price: number;
+};
 export type Quote = {
   id: string;
   number: string;
   enquiryId: string;
   clientId: string;
   packageId: string;
+  /** Type of shoot, e.g. "Wedding". */
   event: string;
-  /** Event start date. */
+  /** Absent on quotations created before events had their own dates; read through `quoteEvents`. */
+  events?: ShootEvent[] | undefined;
+  /** First event date (derived from `events`). */
   date: string;
-  /** Event end date. Absent on quotations created before multi-day events; treat as `date`. */
+  /** Last event date. Absent on quotations created before multi-day events; treat as `date`. */
   endDate?: string | undefined;
   location: string;
   items: { name: string; price: number }[];
@@ -109,6 +129,8 @@ export type Booking = {
   quoteId: string;
   clientId: string;
   event: string;
+  /** Absent on bookings created before events had their own dates; read through `bookingEvents`. */
+  events?: ShootEvent[] | undefined;
   date: string;
   endDate: string;
   location: string;
@@ -346,11 +368,13 @@ export type QuoteTotals = { subtotal: number; discount: number; total: number; b
 /** Single source of truth for the amounts on a multi-package quotation (mirrored on the server). */
 export function calcTotals(input: {
   packages: QuotePackage[];
+  events?: ShootEvent[] | undefined;
   discount?: number | undefined;
   advance?: number | undefined;
 }): QuoteTotals {
   const subtotal = round2(
-    input.packages.reduce((sum, p) => sum + (p.countInTotal ? packageTotal(p) : 0), 0),
+    input.packages.reduce((sum, p) => sum + (p.countInTotal ? packageTotal(p) : 0), 0) +
+      (input.events || []).reduce((sum, e) => sum + Math.max(0, num(e.price)), 0),
   );
   const discount = round2(Math.min(Math.max(0, num(input.discount)), subtotal));
   const total = round2(subtotal - discount);
@@ -438,6 +462,213 @@ export const formatDate = (date: string) =>
 /** "12 Dec 2026" for a single day, "12 Dec 2026 – 14 Dec 2026" for a range. */
 export const formatDateRange = (start: string, end?: string) =>
   end && start && end !== start ? `${formatDate(start)} – ${formatDate(end)}` : formatDate(start);
+
+// ---------------------------------------------------------------- events
+
+/** Shoot types offered when creating a quotation, with the events usually booked for each. */
+export const SHOOT_TYPES: Record<string, string[]> = {
+  Wedding: ["Pre-wedding", "Engagement", "Mehndi", "Haldi", "Sangeet", "Wedding", "Reception"],
+  "Pre-wedding": ["Pre-wedding"],
+  Engagement: ["Engagement"],
+  Birthday: ["Birthday"],
+  Corporate: ["Corporate event"],
+};
+export const MAX_EVENTS = 30;
+
+/** Crew offered in the quotation's team dropdowns. */
+const CREW_ROLES = [
+  "Photographer",
+  "Traditional photographer",
+  "Candid photographer",
+  "Videographer",
+  "Traditional videographer",
+  "Cinematographer",
+  "Drone operator",
+  "Reel creator",
+  "Photo editor",
+  "Video editor",
+  "Album designer",
+  "Lighting technician",
+  "LED screen operator",
+  "Live streaming operator",
+  "Makeup artist",
+  "Assistant",
+];
+/** The usual roles plus any others used by the studio's own team. */
+export function crewRoles(data: Platform): string[] {
+  const roles = [...CREW_ROLES];
+  data.team.forEach(({ role }) => {
+    const name = role.trim();
+    if (name && name !== "Other" && !roles.some((x) => x.toLowerCase() === name.toLowerCase())) roles.push(name);
+  });
+  return roles;
+}
+
+export const blankEvent = (name = ""): ShootEvent => ({
+  id: newId(),
+  name,
+  date: "",
+  endDate: "",
+  startTime: "",
+  endTime: "",
+  location: "",
+  services: "",
+  price: 0,
+});
+/** True once anything beyond the name has been filled in. */
+export const eventHasDetails = (e: ShootEvent) =>
+  !!(e.date || e.endDate || e.startTime || e.endTime || e.location || e.services || e.price);
+
+type HasDates = {
+  id: string;
+  event: string;
+  date: string;
+  endDate?: string | undefined;
+  location: string;
+  events?: ShootEvent[] | undefined;
+};
+// Records saved before events existed read as a single event holding the old date range.
+const eventsOf = (r: HasDates): ShootEvent[] =>
+  r.events?.length
+    ? r.events
+    : [
+        {
+          ...blankEvent(r.event),
+          id: `${r.id}-event`,
+          date: r.date,
+          endDate: r.endDate && r.endDate !== r.date ? r.endDate : "",
+          location: r.location,
+        },
+      ];
+export const quoteEvents = (q: Quote) => eventsOf(q);
+export const bookingEvents = (b: Booking) => eventsOf(b);
+
+/** Date order, with undecided dates last. */
+export const sortEvents = (events: ShootEvent[]) =>
+  [...events].sort(
+    (a, b) =>
+      (a.date || "9999").localeCompare(b.date || "9999") ||
+      (a.startTime || "99").localeCompare(b.startTime || "99"),
+  );
+const cleanEvent = (e: ShootEvent): ShootEvent => ({
+  id: e.id,
+  name: e.name.trim(),
+  date: e.date,
+  endDate: e.date && e.endDate > e.date ? e.endDate : "",
+  startTime: e.startTime,
+  endTime: e.endTime,
+  location: e.location.trim(),
+  services: e.services.trim(),
+  price: Math.max(0, num(e.price)),
+});
+/** Cleaned, date-ordered events plus the overall dates and venue shown in lists and documents. */
+export function summarizeEvents(list: ShootEvent[]) {
+  const events = sortEvents(list.map(cleanEvent));
+  const dated = events.filter((e) => e.date);
+  const venues = [...new Set(events.map((e) => e.location).filter(Boolean))];
+  return {
+    events,
+    date: dated[0]?.date || "",
+    endDate: dated.reduce((last, e) => ((e.endDate || e.date) > last ? e.endDate || e.date : last), ""),
+    location: venues.join(", ").slice(0, 200),
+  };
+}
+/** Every shoot day with the names of the events on it, in date order. */
+export function eventDays(events: ShootEvent[]): { date: string; names: string }[] {
+  const days = new Map<string, string[]>();
+  events.forEach((e) =>
+    shootDays(e.date, e.endDate).forEach((d) => days.set(d, [...(days.get(d) || []), e.name])),
+  );
+  return [...days]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, names]) => ({ date, names: names.filter(Boolean).join(" + ") }));
+}
+
+const formatTime = (time: string) => {
+  const [h, m] = time.split(":").map(Number);
+  return `${(h! + 11) % 12 + 1}:${String(m).padStart(2, "0")} ${h! < 12 ? "AM" : "PM"}`;
+};
+export const endsNextDay = (e: Pick<ShootEvent, "startTime" | "endTime">) =>
+  !!(e.startTime && e.endTime && e.endTime < e.startTime);
+/** "6:00 PM – 1:00 AM (next day)", "from 6:00 PM", or "" when no time is set. */
+export function formatEventTime(e: Pick<ShootEvent, "startTime" | "endTime">) {
+  if (e.startTime && e.endTime)
+    return `${formatTime(e.startTime)} – ${formatTime(e.endTime)}${endsNextDay(e) ? " (next day)" : ""}`;
+  if (e.startTime) return `from ${formatTime(e.startTime)}`;
+  return e.endTime ? `until ${formatTime(e.endTime)}` : "";
+}
+export const formatEventDate = (e: Pick<ShootEvent, "date" | "endDate">) =>
+  e.date ? formatDateRange(e.date, e.endDate) : "Date to be decided";
+
+export type ScheduleEntry = {
+  key: string;
+  /** Booking or quotation the entry belongs to. */
+  id: string;
+  kind: "booking" | "quote";
+  /** Sent to the client but not accepted yet. */
+  tentative: boolean;
+  clientId: string;
+  /** Shoot type, e.g. "Wedding". */
+  shoot: string;
+  event: ShootEvent;
+};
+/** Every dated event of bookings and of quotations that may still become bookings, in date order. */
+export function scheduleOf(data: Platform): ScheduleEntry[] {
+  const entry = (kind: ScheduleEntry["kind"], r: Booking | Quote, tentative: boolean) =>
+    eventsOf(r)
+      .filter((e) => e.date)
+      .map((event) => ({
+        key: `${r.id}:${event.id}`,
+        id: r.id,
+        kind,
+        tentative,
+        clientId: r.clientId,
+        shoot: r.event,
+        event,
+      }));
+  const booked = new Set(data.bookings.map((b) => b.quoteId));
+  return [
+    ...data.bookings.flatMap((b) => entry("booking", b, false)),
+    ...data.quotes
+      .filter((q) => !booked.has(q.id) && ["Pending", "Changes requested", "Accepted"].includes(q.status))
+      .flatMap((q) => entry("quote", q, q.status !== "Accepted")),
+  ].sort(
+    (a, b) =>
+      a.event.date.localeCompare(b.event.date) || a.event.startTime.localeCompare(b.event.startTime),
+  );
+}
+/** Other work on the same days as an event. A warning only: a studio may have a second team. */
+export function eventConflicts(
+  data: Platform,
+  event: ShootEvent,
+  ignore: { quoteId?: string | undefined; bookingId?: string | undefined } = {},
+): string[] {
+  if (!event.date) return [];
+  const end = event.endDate || event.date;
+  const overlaps = (from: string, to: string) => from <= end && (to || from) >= event.date;
+  const own = data.quotes.find((q) => q.id === ignore.quoteId);
+  const root = own?.rootId || ignore.quoteId;
+  // All versions of the quotation being edited count as the same job.
+  const sameJob = (id: string) =>
+    !!root && data.quotes.some((q) => q.id === id && (q.rootId || q.id) === root);
+  const clientName = (id: string) => data.clients.find((c) => c.id === id)?.name || "another client";
+  return [
+    ...scheduleOf(data)
+      .filter((s) => overlaps(s.event.date, s.event.endDate))
+      .filter((s) =>
+        s.kind === "quote"
+          ? !sameJob(s.id)
+          : s.id !== ignore.bookingId && !sameJob(data.bookings.find((b) => b.id === s.id)!.quoteId),
+      )
+      .map(
+        (s) =>
+          `${s.event.name || s.shoot} for ${clientName(s.clientId)} ${s.tentative ? "(quotation sent, not confirmed)" : "(confirmed)"}`,
+      ),
+    ...data.assists
+      .filter((j) => j.date && overlaps(j.date, j.endDate))
+      .map((j) => `Assisting ${j.photographer}: ${j.event}`),
+  ];
+}
 
 const STARTER_SERVICES: [string, string, number][] = [
   ["Traditional photographer", "Photography", 15000],
@@ -596,29 +827,57 @@ export function quotePackagesOf(q: Quote): QuotePackage[] {
     },
   ];
 }
-/** Flat priced lines (counted packages only) for invoices and the public page. */
-export const itemsFromPackages = (packages: QuotePackage[]) =>
-  packages.filter((p) => p.countInTotal).map((p) => ({ name: p.title, price: num(p.price) }));
+/** Turns any price or crew stored on an event into its own package, keeping the total the same. */
+export function moveEventPricesToPackages(events: ShootEvent[], packages: QuotePackage[]) {
+  return {
+    events: events.map((e) => ({ ...e, price: 0, services: "" })),
+    packages: [
+      ...packages,
+      ...events
+        .filter((e) => e.price > 0 || e.services)
+        .map((e) => ({
+          ...blankQuotePackage(),
+          title: e.name,
+          price: e.price,
+          team: e.services.split(",").filter((x) => x.trim()).map(parseTeamLine),
+        })),
+    ],
+  };
+}
+/** Flat priced lines (priced events, then counted packages) for invoices and the public page. */
+const quoteItems = (packages: QuotePackage[], events: ShootEvent[] = []) => [
+  ...events.filter((e) => e.price > 0).map((e) => ({ name: e.name, price: e.price })),
+  ...packages.filter((p) => p.countInTotal).map((p) => ({ name: p.title, price: num(p.price) })),
+];
 
 export type QuoteValidation = {
   clientName?: string;
   phone?: string;
-  date?: string;
-  endDate?: string;
-  venue?: string;
+  events?: string;
   packages?: string;
   discount?: string;
   advance?: string;
-  /** Per-package problems, keyed `title:<id>`, `price:<id>` and `team:<id>`. */
+  /**
+   * Per-package problems, keyed `title:<id>`, `price:<id>` and `team:<id>`, and per-event problems, keyed
+   * `eventName:<id>`, `eventDate:<id>` and `eventEnd:<id>`.
+   */
   [key: string]: string | undefined;
 };
+export function validateEvents(events: ShootEvent[]): QuoteValidation {
+  const e: QuoteValidation = {};
+  events.forEach((ev) => {
+    if (!ev.name.trim()) e[`eventName:${ev.id}`] = "Enter the event name";
+    if (ev.endDate && !ev.date) e[`eventDate:${ev.id}`] = "Add the first day";
+    else if (ev.endDate && ev.endDate < ev.date)
+      e[`eventEnd:${ev.id}`] = "Last day cannot be before the first day";
+  });
+  return e;
+}
 /** Field-level problems; an empty object means the quotation can be saved. */
 export function validateQuote(input: {
   clientName: string;
   phone: string;
-  date: string;
-  endDate?: string | undefined;
-  venue: string;
+  events: ShootEvent[];
   packages: QuotePackage[];
   discount?: number | undefined;
   advance?: number | undefined;
@@ -628,10 +887,9 @@ export function validateQuote(input: {
   const digits = input.phone.replace(/\D/g, "");
   if (!input.phone.trim()) e.phone = "Enter a phone number";
   else if (digits.length < 10 || digits.length > 13) e.phone = "Enter a valid phone number";
-  if (!input.date) e.date = "Pick the event start date";
-  if (!input.endDate) e.endDate = "Pick the event end date";
-  else if (input.date && input.endDate < input.date) e.endDate = "End date cannot be before the start date";
-  if (!input.venue.trim()) e.venue = "Enter the venue";
+  // Dates and venues are optional: shoots like pre-weddings are often booked before they are decided.
+  if (!input.events.length) e.events = "Add at least one event";
+  Object.assign(e, validateEvents(input.events));
   if (!input.packages.length) e.packages = "Add at least one package";
   input.packages.forEach((p) => {
     if (!p.title.trim()) e[`title:${p.id}`] = "Package title is required";
@@ -659,11 +917,13 @@ const cleanPackage = (p: QuotePackage): QuotePackage => ({
 /** Cleans the packages and recomputes every derived amount, ignoring whatever totals the caller held. */
 export function finalizeQuote(q: Quote): Quote {
   const packages = (q.packages || []).map(cleanPackage);
+  const summary = summarizeEvents(quoteEvents(q));
   return {
     ...q,
+    ...summary,
     packages,
-    items: itemsFromPackages(packages),
-    discount: calcTotals({ packages, discount: q.discount }).discount,
+    items: quoteItems(packages, summary.events),
+    discount: calcTotals({ packages, events: summary.events, discount: q.discount }).discount,
   };
 }
 export const copyQuotePackages = (packages: QuotePackage[]): QuotePackage[] =>
